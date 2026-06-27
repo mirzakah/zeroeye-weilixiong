@@ -203,7 +203,7 @@ class NginxLogParser(LogParser):
 # ---------------------------------------------------------------------------
 
 class LogAggregator:
-    def __init__(self):
+    def __init__(self, parse_error_report_path: Optional[str] = None):
         self.parsers = [JSONLogParser(), TextLogParser(), NginxLogParser()]
         self.entries: List[Dict[str, Any]] = []
         self.level_counts: Counter = Counter()
@@ -212,19 +212,21 @@ class LogAggregator:
         self.error_patterns: Counter = Counter()
         self.top_errors: Counter = Counter()
         self.errors_by_service: Dict[str, List[str]] = defaultdict(list)
+        self.parse_error_report_path = parse_error_report_path
+        self.parse_errors: List[Dict[str, Any]] = []
 
     def process_file(self, filepath: str) -> int:
         parsed_count = 0
         try:
             if filepath.endswith('.gz'):
                 with gzip.open(filepath, 'rt', errors='replace') as f:
-                    for line in f:
-                        if self._parse_line(line):
+                    for line_number, line in enumerate(f, start=1):
+                        if self._parse_line(line, filepath=filepath, line_number=line_number):
                             parsed_count += 1
             else:
                 with open(filepath, 'r', errors='replace') as f:
-                    for line in f:
-                        if self._parse_line(line):
+                    for line_number, line in enumerate(f, start=1):
+                        if self._parse_line(line, filepath=filepath, line_number=line_number):
                             parsed_count += 1
         except Exception as e:
             logger.error(f"Error processing {filepath}: {e}")
@@ -240,7 +242,12 @@ class LogAggregator:
             logger.debug(f"  {filepath.name}: {count} entries")
         return total
 
-    def _parse_line(self, line: str) -> bool:
+    def _parse_line(
+        self,
+        line: str,
+        filepath: Optional[str] = None,
+        line_number: Optional[int] = None,
+    ) -> bool:
         for parser in self.parsers:
             entry = parser.parse(line)
             if entry:
@@ -260,7 +267,61 @@ class LogAggregator:
                     self.errors_by_service[service].append(msg)
                     self.error_patterns[msg] += 1
                 return True
+            if isinstance(parser, JSONLogParser) and self._should_report_json_parse_error(
+                line,
+                filepath,
+            ):
+                self._record_parse_error(
+                    parser="json",
+                    filepath=filepath,
+                    line_number=line_number,
+                    message="Malformed JSON log record",
+                    error="JSON syntax error",
+                )
+                return False
         return False
+
+    def _should_report_json_parse_error(self, line: str, filepath: Optional[str]) -> bool:
+        stripped = line.strip()
+        if not stripped:
+            return False
+        path = Path(filepath or "")
+        looks_json_file = path.suffix.lower() in {".json", ".jsonl"}
+        looks_json_line = stripped.startswith(("{", "["))
+        if not looks_json_file and not looks_json_line:
+            return False
+        try:
+            json.loads(stripped)
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    def _record_parse_error(
+        self,
+        parser: str,
+        filepath: Optional[str],
+        line_number: Optional[int],
+        message: str,
+        error: str,
+    ) -> None:
+        self.parse_errors.append(
+            {
+                "parser_type": parser,
+                "file_path": filepath or "",
+                "line_number": line_number or 0,
+                "message": message,
+                "error": error,
+            }
+        )
+
+    def write_parse_error_report(self) -> None:
+        if not self.parse_error_report_path:
+            return
+        output_path = Path(self.parse_error_report_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, 'w') as f:
+            json.dump(self.parse_errors, f, indent=2)
+        logger.info(f"Parse error report exported to {output_path}")
 
     def get_summary(self) -> Dict[str, Any]:
         return {
@@ -410,6 +471,10 @@ def parse_args():
     parser.add_argument("--dir", help="Directory containing log files")
     parser.add_argument("--output", "-o", default="log_report.json", help="Output file path")
     parser.add_argument("--format", choices=["json", "csv", "html"], default="json", help="Output format")
+    parser.add_argument(
+        "--parse-error-report",
+        help="Write sanitized JSON parse failures to this JSON file",
+    )
     parser.add_argument("--search", help="Search for a string in logs")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     return parser.parse_args()
@@ -420,7 +485,7 @@ def main():
     if args.verbose:
         logger.setLevel(logging.DEBUG)
 
-    aggregator = LogAggregator()
+    aggregator = LogAggregator(parse_error_report_path=args.parse_error_report)
 
     if args.input:
         if '*' in args.input or '?' in args.input:
@@ -443,6 +508,8 @@ def main():
             print(f"  [{r.get('level', '?')}] [{r.get('service', '?')}] {r.get('message', '')[:120]}")
         if len(results) > 20:
             print(f"  ... and {len(results) - 20} more")
+
+    aggregator.write_parse_error_report()
 
     summary = aggregator.get_summary()
     print(f"\nSummary:")
